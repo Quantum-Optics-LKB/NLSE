@@ -78,15 +78,21 @@ class GPE(NLSE):
         # do some conversion for the units
         self.I_sat *= epsilon_0 * c / 2
 
-    def _build_propagator(self) -> np.ndarray:
+    def _build_propagator(
+        self,
+        dz: Union[float, complex, None] = None,
+        dtype: Union[np.dtype, type, None] = None,
+    ) -> np.ndarray:
         """Build the linear propagation matrix.
 
         Returns:
             propagator (np.ndarray): the propagator matrix
         """
+        step = self.delta_t if dz is None else dz
+        target_dtype = np.complex64 if dtype is None else np.dtype(dtype)
         propagator = np.exp(
-            -1j * 0.5 * hbar * (self.Kxx**2 + self.Kyy**2) / self.m * self.delta_t
-        ).astype(np.complex64)
+            -1j * 0.5 * hbar * (self.Kxx**2 + self.Kyy**2) / self.m * step
+        ).astype(target_dtype, copy=False)
         return propagator
 
     def _prepare_output_array(self, E_in: np.ndarray, normalize: bool) -> np.ndarray:

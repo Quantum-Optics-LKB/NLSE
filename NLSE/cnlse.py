@@ -176,17 +176,26 @@ class CNLSE(NLSE):
                 if isinstance(self.n12, cla.Array):
                     self.n12 = self.n12.get()
 
-    def _build_propagator(self) -> np.ndarray:
-        """Build the propagators.
+    def _build_propagator(
+        self,
+        dz: Union[float, complex, None] = None,
+        dtype: Union[np.dtype, type, None] = None,
+    ) -> np.ndarray:
+        """Build the propagators for both components.
+
+        Args:
+            dz (float or complex, optional): Propagation step size. Defaults to ``self.delta_z``.
+            dtype (np.dtype, optional): Target complex dtype. Defaults to component 1's dtype.
 
         Returns:
-            propagator1 (np.ndarray): The propagator for the first component.
-            propagator2 (np.ndarray): The propagator for the second component.
+            np.ndarray: Stacked array ``[propagator1, propagator2]``.
         """
-        propagator1 = super()._build_propagator()
+        propagator1 = super()._build_propagator(dz=dz, dtype=dtype)
+        step = self.delta_z if dz is None else dz
+        target_dtype = propagator1.dtype if dtype is None else np.dtype(dtype)
         propagator2 = np.exp(
-            -1j * 0.5 * (self.Kxx**2 + self.Kyy**2) / self.k2 * self.delta_z
-        ).astype(np.complex64)
+            -1j * 0.5 * (self.Kxx**2 + self.Kyy**2) / self.k2 * step
+        ).astype(target_dtype, copy=False)
         return np.array([propagator1, propagator2])
 
     def _take_components(self, A: np.ndarray) -> tuple:
@@ -201,6 +210,74 @@ class CNLSE(NLSE):
         A2 = A[..., 1, :, :]
         return A1, A2
 
+    def _apply_nonlinear_c(
+        self,
+        A: np.ndarray,
+        A1: np.ndarray,
+        A2: np.ndarray,
+        A_sq: np.ndarray,
+        V: Union[np.ndarray, None],
+        dz: Union[float, complex],
+    ) -> None:
+        """Apply real-space coupled nonlinear terms over step ``dz``."""
+        self._kernels.square_mod(A, A_sq)
+        A_sq_1, A_sq_2 = self._take_components(A_sq)
+        if self.nl_length > 0:
+            A_sq_1 = self._convolution(
+                A_sq_1, self.nl_profile, mode="same", axes=self._last_axes
+            )
+            A_sq_2 = self._convolution(
+                A_sq_2, self.nl_profile, mode="same", axes=self._last_axes
+            )
+        if V is None:
+            self._kernels.nl_prop_without_V_c(
+                A1,
+                A_sq_1,
+                A_sq_2,
+                dz,
+                self.alpha / 2,
+                self.k / 2 * self.n2 * c * epsilon_0,
+                self.k / 2 * self.n12 * c * epsilon_0,
+                2 * self.I_sat / (epsilon_0 * c),
+                2 * self.I_sat2 / (epsilon_0 * c),
+            )
+            self._kernels.nl_prop_without_V_c(
+                A2,
+                A_sq_2,
+                A_sq_1,
+                dz,
+                self.alpha2 / 2,
+                self.k2 / 2 * self.n22 * c * epsilon_0,
+                self.k2 / 2 * self.n12 * c * epsilon_0,
+                2 * self.I_sat2 / (epsilon_0 * c),
+                2 * self.I_sat / (epsilon_0 * c),
+            )
+        else:
+            self._kernels.nl_prop_c(
+                A1,
+                A_sq_1,
+                A_sq_2,
+                dz,
+                self.alpha / 2,
+                self.k / 2 * V,
+                self.k / 2 * self.n2 * c * epsilon_0,
+                self.k / 2 * self.n12 * c * epsilon_0,
+                2 * self.I_sat / (epsilon_0 * c),
+                2 * self.I_sat2 / (epsilon_0 * c),
+            )
+            self._kernels.nl_prop_c(
+                A2,
+                A_sq_2,
+                A_sq_1,
+                dz,
+                self.alpha2 / 2,
+                self.k2 / 2 * V,
+                self.k2 / 2 * self.n22 * c * epsilon_0,
+                self.k2 / 2 * self.n12 * c * epsilon_0,
+                2 * self.I_sat2 / (epsilon_0 * c),
+                2 * self.I_sat / (epsilon_0 * c),
+            )
+
     def split_step(
         self,
         A: np.ndarray,
@@ -209,6 +286,7 @@ class CNLSE(NLSE):
         propagator: np.ndarray,
         plans: list,
         precision: str = "single",
+        dz: Union[float, complex, None] = None,
     ) -> None:
         """Split step function for one propagation step
 
@@ -221,206 +299,44 @@ class CNLSE(NLSE):
             plans (list): List of FFT plan objects. Either a single FFT plan for
                 both directions (GPU case) or distinct FFT and IFFT plans for
                 FFTW.
-            precision (str, optional): Single or double application of the
-                nonlinear propagation step. Defaults to "single".
+            precision (str, optional): ``"single"`` (1st-order Lie),
+                ``"double"`` (2nd-order Strang), or ``"fourth"`` (4th-order Yoshida).
+                Defaults to ``"single"``.
+            dz (float or complex, optional): Propagation step override.
+                Defaults to ``self.delta_z``.
         Returns:
             None
         """
-        if (
-            self.backend == "GPU"
-            and self.__CUPY_AVAILABLE__
-            or self.backend == "CL"
-            and self.__PYOPENCL_AVAILABLE__
-        ):
-            # on GPU, only one plan for both FFT directions
-            plan_fft = plans[0]
-        else:
-            plan_fft, plan_ifft = plans
+        step_dz = self.delta_z if dz is None else dz
+        if precision == "fourth":
+            w1 = 1.0 / (2.0 - 2.0 ** (1.0 / 3.0))
+            w0 = 1.0 - 2.0 * w1
+            prop_w1 = self._to_device(
+                self._build_propagator(dz=w1 * step_dz, dtype=A.dtype)
+            )
+            prop_w0 = self._to_device(
+                self._build_propagator(dz=w0 * step_dz, dtype=A.dtype)
+            )
+            self.split_step(
+                A, A_sq, V, prop_w1, plans, precision="double", dz=w1 * step_dz
+            )
+            self.split_step(
+                A, A_sq, V, prop_w0, plans, precision="double", dz=w0 * step_dz
+            )
+            self.split_step(
+                A, A_sq, V, prop_w1, plans, precision="double", dz=w1 * step_dz
+            )
+            return
         A1, A2 = self._take_components(A)
         if precision == "double":
-            self._kernels.square_mod(A, A_sq)
-            A_sq_1, A_sq_2 = self._take_components(A_sq)
-            if self.nl_length > 0:
-                A_sq_1 = self._convolution(
-                    A_sq_1, self.nl_profile, mode="same", axes=self._last_axes
-                )
-                A_sq_2 = self._convolution(
-                    A_sq_2, self.nl_profile, mode="same", axes=self._last_axes
-                )
-
-            if V is None:
-                self._kernels.nl_prop_without_V_c(
-                    A1,
-                    A_sq_1,
-                    A_sq_2,
-                    self.delta_z / 2,
-                    self.alpha / 2,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    self.k / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                )
-                self._kernels.nl_prop_without_V_c(
-                    A2,
-                    A_sq_2,
-                    A_sq_1,
-                    self.delta_z / 2,
-                    self.alpha2 / 2,
-                    self.k2 / 2 * self.n22 * c * epsilon_0,
-                    self.k2 / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
-            else:
-                self._kernels.nl_prop_c(
-                    A1,
-                    A_sq_1,
-                    A_sq_2,
-                    self.delta_z / 2,
-                    self.alpha / 2,
-                    self.k / 2 * V,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    self.k / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                )
-                self._kernels.nl_prop_c(
-                    A2,
-                    A_sq_2,
-                    A_sq_1,
-                    self.delta_z / 2,
-                    self.alpha2 / 2,
-                    self.k2 / 2 * V,
-                    self.k2 / 2 * self.n22 * c * epsilon_0,
-                    self.k2 / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
-        if (
-            self.backend == "GPU"
-            and self.__CUPY_AVAILABLE__
-            or self.backend == "CL"
-            and self.__PYOPENCL_AVAILABLE__
-        ):
-            plan_fft.fft(A, A)
-            # linear step in Fourier domain (shifted)
-            A *= propagator
-            plan_fft.ifft(A, A)
+            self._apply_nonlinear_c(A, A1, A2, A_sq, V, step_dz / 2)
+            self._apply_linear(A, propagator, plans)
+            self._apply_nonlinear_c(A, A1, A2, A_sq, V, step_dz / 2)
         else:
-            plan_fft, plan_ifft = plans
-            plan_fft(input_array=A, output_array=A)
-            np.multiply(A, propagator, out=A)
-            plan_ifft(input_array=A, output_array=A, normalise_idft=True)
-        # fft normalization
-        self._kernels.square_mod(A, A_sq)
-        A_sq_1, A_sq_2 = self._take_components(A_sq)
-        if self.nl_length > 0:
-            A_sq_1 = self._convolution(
-                A_sq_1, self.nl_profile, mode="same", axes=self._last_axes
-            )
-            A_sq_2 = self._convolution(
-                A_sq_2, self.nl_profile, mode="same", axes=self._last_axes
-            )
-        if precision == "double":
-            if V is None:
-                self._kernels.nl_prop_without_V_c(
-                    A1,
-                    A_sq_1,
-                    A_sq_2,
-                    self.delta_z / 2,
-                    self.alpha / 2,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    self.k / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                )
-                self._kernels.nl_prop_without_V_c(
-                    A2,
-                    A_sq_2,
-                    A_sq_1,
-                    self.delta_z / 2,
-                    self.alpha2 / 2,
-                    self.k2 / 2 * self.n22 * c * epsilon_0,
-                    self.k2 / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
-            else:
-                self._kernels.nl_prop_c(
-                    A1,
-                    A_sq_1,
-                    A_sq_2,
-                    self.delta_z / 2,
-                    self.alpha / 2,
-                    self.k / 2 * V,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    self.k / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                )
-                self._kernels.nl_prop_c(
-                    A2,
-                    A_sq_2,
-                    A_sq_1,
-                    self.delta_z / 2,
-                    self.alpha2 / 2,
-                    self.k2 / 2 * V,
-                    self.k2 / 2 * self.n22 * c * epsilon_0,
-                    self.k2 / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
-        else:
-            if V is None:
-                self._kernels.nl_prop_without_V_c(
-                    A1,
-                    A_sq_1,
-                    A_sq_2,
-                    self.delta_z,
-                    self.alpha / 2,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    self.k / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                )
-                self._kernels.nl_prop_without_V_c(
-                    A2,
-                    A_sq_2,
-                    A_sq_1,
-                    self.delta_z,
-                    self.alpha2 / 2,
-                    self.k2 / 2 * self.n22 * c * epsilon_0,
-                    self.k2 / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
-            else:
-                self._kernels.nl_prop_c(
-                    A1,
-                    A_sq_1,
-                    A_sq_2,
-                    self.delta_z,
-                    self.alpha / 2,
-                    self.k / 2 * V,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    self.k / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                )
-                self._kernels.nl_prop_c(
-                    A2,
-                    A_sq_2,
-                    A_sq_1,
-                    self.delta_z,
-                    self.alpha2 / 2,
-                    self.k2 / 2 * V,
-                    self.k2 / 2 * self.n22 * c * epsilon_0,
-                    self.k2 / 2 * self.n12 * c * epsilon_0,
-                    2 * self.I_sat2 / (epsilon_0 * c),
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
+            self._apply_linear(A, propagator, plans)
+            self._apply_nonlinear_c(A, A1, A2, A_sq, V, step_dz)
             if self.omega is not None:
-                self._kernels.rabi_coupling(A1, A2, self.delta_z, self.omega / 2)
+                self._kernels.rabi_coupling(A1, A2, step_dz, self.omega / 2)
 
     def plot_field(self, A_plot: np.ndarray, z: float) -> None:
         """Plot the field.

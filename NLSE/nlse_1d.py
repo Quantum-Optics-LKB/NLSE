@@ -95,13 +95,24 @@ class NLSE_1d(NLSE):
             A[:] = E_in
         return A, A_sq
 
-    def _build_propagator(self) -> np.ndarray:
+    def _build_propagator(
+        self,
+        dz: Union[float, complex, None] = None,
+        dtype: Union[np.dtype, type, None] = None,
+    ) -> np.ndarray:
         """Build the linear propagation matrix.
+
+        Args:
+            dz (float or complex, optional): Propagation step size. Defaults to ``self.delta_z``.
+            dtype (np.dtype, optional): Target complex dtype. Defaults to ``np.complex128``.
 
         Returns:
             propagator (np.ndarray): the propagator matrix
         """
-        propagator = np.exp(-1j * 0.5 * (self.Kx**2) / self.k * self.delta_z)
+        step = self.delta_z if dz is None else dz
+        propagator = np.exp(-1j * 0.5 * (self.Kx**2) / self.k * step)
+        if dtype is not None:
+            propagator = propagator.astype(dtype, copy=False)
         return propagator
 
     def plot_field(self, A_plot: np.ndarray, z: float) -> None:

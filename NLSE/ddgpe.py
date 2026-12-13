@@ -201,27 +201,32 @@ class DDGPE(CNLSE):
         if isinstance(self.omega_pump, cp.ndarray):
             self.omega_pump = self.omega_pump.get()
 
-    def _build_propagator(self) -> np.ndarray:
+    def _build_propagator(
+        self,
+        dz: Union[float, complex, None] = None,
+        dtype: Union[np.dtype, type, None] = None,
+    ) -> np.ndarray:
         """Build the propagators.
 
         Returns:
             np.ndarray: A tuple of linear propagators for each component.
         """
+        step = self.delta_z if dz is None else dz
+        target_dtype = np.complex64 if dtype is None else np.dtype(dtype)
         propagator1 = np.exp(
             -1j
             * (self.omega_exc * (1 + 0 * self.Kxx**2) - self.omega_pump)
-            * self.delta_z
-        ).astype(np.complex64)
+            * step
+        ).astype(target_dtype, copy=False)
         propagator2 = np.exp(
             -1j
             * (
                 self.omega_cav * np.sqrt(1 + (self.Kxx**2 + self.Kyy**2) / self.k_z**2)
                 - self.omega_pump
             )
-            * self.delta_z
-        ).astype(np.complex64)
+            * step
+        ).astype(target_dtype, copy=False)
         return np.array([propagator1, propagator2])
-        pass
 
     def _prepare_output_array(self, E_in: np.ndarray, normalize: bool) -> np.ndarray:
         """Prepare the output array depending on __BACKEND__.
@@ -252,6 +257,7 @@ class DDGPE(CNLSE):
         propagator: np.ndarray,
         plans: list,
         precision: str = "single",
+        dz: Union[float, complex, None] = None,
     ) -> None:
         """Split step function for one propagation step
 

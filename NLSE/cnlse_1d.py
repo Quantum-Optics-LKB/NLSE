@@ -1,3 +1,5 @@
+from typing import Union
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pyfftw
@@ -116,18 +118,25 @@ class CNLSE_1d(CNLSE):
         A2 = A[..., 1, :]
         return A1, A2
 
-    def _build_propagator(self) -> np.ndarray:
+    def _build_propagator(
+        self,
+        dz: Union[float, complex, None] = None,
+        dtype: Union[np.dtype, type, None] = None,
+    ) -> np.ndarray:
         """Builds the linear propagation matrix
 
         Args:
-            precision (str, optional): "single" or "double" application of the
-            propagator.
-            Defaults to "single".
+            dz (float or complex, optional): Propagation step size. Defaults to ``self.delta_z``.
+            dtype (np.dtype, optional): Target complex dtype. Defaults to ``np.complex128``.
         Returns:
             propagator (np.ndarray): the propagator matrix
         """
-        propagator1 = np.exp(-1j * 0.5 * (self.Kx**2) / self.k * self.delta_z)
-        propagator2 = np.exp(-1j * 0.5 * (self.Kx**2) / self.k2 * self.delta_z)
+        step = self.delta_z if dz is None else dz
+        propagator1 = np.exp(-1j * 0.5 * (self.Kx**2) / self.k * step)
+        propagator2 = np.exp(-1j * 0.5 * (self.Kx**2) / self.k2 * step)
+        if dtype is not None:
+            propagator1 = propagator1.astype(dtype, copy=False)
+            propagator2 = propagator2.astype(dtype, copy=False)
         return np.array([propagator1, propagator2])
 
     def plot_field(self, A_plot: np.ndarray, z: float) -> None:

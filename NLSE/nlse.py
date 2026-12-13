@@ -119,7 +119,7 @@ class NLSE:
             num=NX,
             endpoint=False,
             retstep=True,
-            dtype=np.float32,
+            dtype=np.float64,
         )
         self.Y, self.delta_Y = np.linspace(
             -self.window[1] / 2,
@@ -127,7 +127,7 @@ class NLSE:
             num=NY,
             endpoint=False,
             retstep=True,
-            dtype=np.float32,
+            dtype=np.float64,
         )
         # define last axes for broadcasting operations
         self._last_axes = (-2, -1)
@@ -185,16 +185,34 @@ class NLSE:
                 self._kernels = kernels_cpu
                 self._convolution = signal.oaconvolve
 
-    def _build_propagator(self) -> np.ndarray:
+    def _build_propagator(
+        self,
+        dz: Union[float, complex, None] = None,
+        dtype: Union[np.dtype, type, None] = None,
+    ) -> np.ndarray:
         """Build the linear propagation matrix.
+
+        Args:
+            dz (float or complex, optional): Propagation step size. Defaults to ``self.delta_z``.
+            dtype (np.dtype, optional): Target complex dtype. Defaults to ``np.complex64``.
 
         Returns:
             propagator (np.ndarray): the propagator matrix
         """
+        step = self.delta_z if dz is None else dz
+        target_dtype = np.complex64 if dtype is None else np.dtype(dtype)
         propagator = np.exp(
-            -1j * 0.5 * (self.Kxx**2 + self.Kyy**2) / self.k * self.delta_z
-        ).astype(np.complex64)
+            -1j * 0.5 * (self.Kxx**2 + self.Kyy**2) / self.k * step
+        ).astype(target_dtype, copy=False)
         return propagator
+
+    def _to_device(self, arr: np.ndarray) -> Any:
+        """Transfer a NumPy array to the active GPU/OpenCL device when needed."""
+        if self.backend == "GPU" and self.__CUPY_AVAILABLE__:
+            return cp.asarray(arr)
+        if self.backend == "CL" and self.__PYOPENCL_AVAILABLE__:
+            return cla.to_device(self._cl_queue, arr)
+        return arr
 
     def _build_fft_plan(self, A: np.ndarray) -> list:
         """Build the FFT plan objects for propagation.
@@ -235,16 +253,20 @@ class NLSE:
                     pyfftw.import_wisdom(wisdom)
             except FileNotFoundError:
                 print("No FFT wisdom found, starting over ...")
+            # Plan on an aligned scratch buffer so FFTW_MEASURE does not overwrite A.
+            scratch = pyfftw.empty_aligned(
+                A.shape, dtype=A.dtype, n=pyfftw.simd_alignment
+            )
             plan_fft = pyfftw.FFTW(
-                A,
-                A,
+                scratch,
+                scratch,
                 direction="FFTW_FORWARD",
                 threads=multiprocessing.cpu_count(),
                 axes=self._last_axes,
             )
             plan_ifft = pyfftw.FFTW(
-                A,
-                A,
+                scratch,
+                scratch,
                 direction="FFTW_BACKWARD",
                 threads=multiprocessing.cpu_count(),
                 axes=self._last_axes,
@@ -369,6 +391,59 @@ class NLSE:
                 if isinstance(self.I_sat, cla.Array):
                     self.I_sat = self.I_sat.get()
 
+    def _apply_nonlinear(
+        self,
+        A: np.ndarray,
+        A_sq: np.ndarray,
+        V: Union[np.ndarray, None],
+        dz: Union[float, complex],
+    ) -> None:
+        """Apply real-space potential, absorption, and Kerr nonlinearity over step ``dz``."""
+        self._kernels.square_mod(A, A_sq)
+        if self.nl_length > 0:
+            A_sq[:] = self._convolution(
+                A_sq, self.nl_profile, mode="same", axes=self._last_axes
+            )
+        if V is None:
+            self._kernels.nl_prop_without_V(
+                A,
+                A_sq,
+                dz,
+                self.alpha / 2,
+                self.k / 2 * self.n2 * c * epsilon_0,
+                2 * self.I_sat / (epsilon_0 * c),
+            )
+        else:
+            self._kernels.nl_prop(
+                A,
+                A_sq,
+                dz,
+                self.alpha / 2,
+                self.k / 2 * V,
+                self.k / 2 * self.n2 * c * epsilon_0,
+                2 * self.I_sat / (epsilon_0 * c),
+            )
+
+    def _apply_linear(
+        self, A: np.ndarray, propagator: np.ndarray, plans: list
+    ) -> None:
+        """Apply linear Fourier propagation in-place."""
+        if (
+            self.backend == "GPU"
+            and self.__CUPY_AVAILABLE__
+            or self.backend == "CL"
+            and self.__PYOPENCL_AVAILABLE__
+        ):
+            plan_fft = plans[0]
+            plan_fft.fft(A, A)
+            A *= propagator
+            plan_fft.ifft(A, A)
+        else:
+            plan_fft, plan_ifft = plans
+            plan_fft(input_array=A, output_array=A)
+            np.multiply(A, propagator, out=A)
+            plan_ifft(input_array=A, output_array=A, normalise_idft=True)
+
     def split_step(
         self,
         A: np.ndarray,
@@ -377,6 +452,7 @@ class NLSE:
         propagator: np.ndarray,
         plans: list,
         precision: str = "single",
+        dz: Union[float, complex, None] = None,
     ) -> None:
         """Split step function for one propagation step.
 
@@ -388,103 +464,39 @@ class NLSE:
             plans (list): List of FFT plan objects.
                 Either a single FFT plan for both directions (GPU case)
                 or distinct FFT and IFFT plans for FFTW.
-            precision (str, optional): Single or double application of
-                the nonlinear propagation step. Defaults to "single".
+            precision (str, optional): ``"single"`` (1st-order Lie),
+                ``"double"`` (2nd-order Strang), or ``"fourth"`` (4th-order Yoshida).
+                Defaults to ``"single"``.
+            dz (float or complex, optional): Propagation step override.
+                Defaults to ``self.delta_z``.
         """
-        if (
-            self.backend == "GPU"
-            and self.__CUPY_AVAILABLE__
-            or self.backend == "CL"
-            and self.__PYOPENCL_AVAILABLE__
-        ):
-            # on GPU, only one plan for both FFT directions
-            plan_fft = plans[0]
-        else:
-            plan_fft, plan_ifft = plans
-        if precision == "double":
-            self._kernels.square_mod(A, A_sq)
-            if self.nl_length > 0:
-                A_sq[:] = self._convolution(
-                    A_sq, self.nl_profile, mode="same", axes=self._last_axes
-                )
-            if V is None:
-                self._kernels.nl_prop_without_V(
-                    A,
-                    A_sq,
-                    self.delta_z / 2,
-                    self.alpha / 2,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
-            else:
-                self._kernels.nl_prop(
-                    A,
-                    A_sq,
-                    self.delta_z / 2,
-                    self.alpha / 2,
-                    self.k / 2 * V,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
-        if (
-            self.backend == "GPU"
-            and self.__CUPY_AVAILABLE__
-            or self.backend == "CL"
-            and self.__PYOPENCL_AVAILABLE__
-        ):
-            plan_fft.fft(A, A)
-            # linear step in Fourier domain (shifted)
-            A *= propagator
-            plan_fft.ifft(A, A)
-        else:
-            plan_fft(input_array=A, output_array=A)
-            np.multiply(A, propagator, out=A)
-            plan_ifft(input_array=A, output_array=A, normalise_idft=True)
-        self._kernels.square_mod(A, A_sq)
-        if self.nl_length > 0:
-            A_sq[:] = self._convolution(
-                A_sq, self.nl_profile, mode="same", axes=self._last_axes
+        step_dz = self.delta_z if dz is None else dz
+        if precision == "fourth":
+            w1 = 1.0 / (2.0 - 2.0 ** (1.0 / 3.0))
+            w0 = 1.0 - 2.0 * w1
+            prop_w1 = self._to_device(
+                self._build_propagator(dz=w1 * step_dz, dtype=A.dtype)
             )
+            prop_w0 = self._to_device(
+                self._build_propagator(dz=w0 * step_dz, dtype=A.dtype)
+            )
+            self.split_step(
+                A, A_sq, V, prop_w1, plans, precision="double", dz=w1 * step_dz
+            )
+            self.split_step(
+                A, A_sq, V, prop_w0, plans, precision="double", dz=w0 * step_dz
+            )
+            self.split_step(
+                A, A_sq, V, prop_w1, plans, precision="double", dz=w1 * step_dz
+            )
+            return
         if precision == "double":
-            if V is None:
-                self._kernels.nl_prop_without_V(
-                    A,
-                    A_sq,
-                    self.delta_z / 2,
-                    self.alpha / 2,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
-            else:
-                self._kernels.nl_prop(
-                    A,
-                    A_sq,
-                    self.delta_z / 2,
-                    self.alpha / 2,
-                    self.k / 2 * V,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
+            self._apply_nonlinear(A, A_sq, V, step_dz / 2)
+            self._apply_linear(A, propagator, plans)
+            self._apply_nonlinear(A, A_sq, V, step_dz / 2)
         else:
-            if V is None:
-                self._kernels.nl_prop_without_V(
-                    A,
-                    A_sq,
-                    self.delta_z,
-                    self.alpha / 2,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
-            else:
-                self._kernels.nl_prop(
-                    A,
-                    A_sq,
-                    self.delta_z,
-                    self.alpha / 2,
-                    self.k / 2 * V,
-                    self.k / 2 * self.n2 * c * epsilon_0,
-                    2 * self.I_sat / (epsilon_0 * c),
-                )
+            self._apply_linear(A, propagator, plans)
+            self._apply_nonlinear(A, A_sq, V, step_dz)
 
     def out_field(
         self,
@@ -511,9 +523,9 @@ class NLSE:
             E_in (np.ndarray): Normalized input field (between 0 and 1).
             z (float): propagation distance in m.
             plot (bool, optional): Plots the results. Defaults to False.
-            precision (str, optional): Does a "double" or a "single" application
-                of the nonlinear term. This leads to a dz (single) or dz^3
-                (double)precision. Defaults to "single".
+            precision (str, optional): Integrator scheme: ``"single"`` (1st-order Lie),
+                ``"double"`` (2nd-order Strang), or ``"fourth"`` (4th-order symplectic
+                Yoshida composition of three Strang steps). Defaults to ``"single"``.
             verbose (bool, optional): Prints progress and time.
                 Defaults to True.
             normalize (bool, optional): Normalize the field to the total power.
@@ -525,6 +537,11 @@ class NLSE:
         Returns:
             np.ndarray: Propagated field in proper units V/m
         """
+        assert precision in (
+            "single",
+            "double",
+            "fourth",
+        ), "precision must be 'single', 'double', or 'fourth'"
         assert (
             E_in.shape[self._last_axes[0] :] == self.XX.shape[self._last_axes[0] :]
         ), "Shape mismatch"
@@ -532,9 +549,9 @@ class NLSE:
             np.complex64,
             np.complex128,
         ], "Type mismatch, E_in should be complex64 or complex128"
-        # define propagator if not already done
+        # define propagator if not already done, matching input precision
         if self.propagator is None:
-            self.propagator = self._build_propagator()
+            self.propagator = self._build_propagator(dtype=E_in.dtype)
         if (
             self.backend == "GPU"
             and self.__CUPY_AVAILABLE__
@@ -548,6 +565,15 @@ class NLSE:
             V = self.V.copy()
         A, A_sq = self._prepare_output_array(E_in, normalize)
         self.plans = self._build_fft_plan(A)
+        if precision == "fourth":
+            w1 = 1.0 / (2.0 - 2.0 ** (1.0 / 3.0))
+            w0 = 1.0 - 2.0 * w1
+            prop_w1 = self._to_device(
+                self._build_propagator(dz=w1 * self.delta_z, dtype=E_in.dtype)
+            )
+            prop_w0 = self._to_device(
+                self._build_propagator(dz=w0 * self.delta_z, dtype=E_in.dtype)
+            )
         if verbose:
             pbar = tqdm.tqdm(
                 total=100,
@@ -570,7 +596,18 @@ class NLSE:
         while abs(z_prop) < z:
             if z > self.L:
                 self.n2 = 0
-            self.split_step(A, A_sq, V, self.propagator, self.plans, precision)
+            if precision == "fourth":
+                self.split_step(
+                    A, A_sq, V, prop_w1, self.plans, precision="double", dz=w1 * self.delta_z
+                )
+                self.split_step(
+                    A, A_sq, V, prop_w0, self.plans, precision="double", dz=w0 * self.delta_z
+                )
+                self.split_step(
+                    A, A_sq, V, prop_w1, self.plans, precision="double", dz=w1 * self.delta_z
+                )
+            else:
+                self.split_step(A, A_sq, V, self.propagator, self.plans, precision)
             if callback is not None:
                 if isinstance(callback, Callable):
                     callback(self, A, z, i, *callback_args)

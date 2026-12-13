@@ -102,16 +102,25 @@ class NLSE_3d(NLSE):
         self.Kxx, self.Kyy, self.Omega = np.meshgrid(self.Kx, self.Ky, self.omega)
         self._last_axes = (-3, -2, -1)  # Axes are x, y, t
 
-    def _build_propagator(self) -> np.ndarray:
+    def _build_propagator(
+        self,
+        dz: Union[float, complex, None] = None,
+        dtype: Union[np.dtype, type, None] = None,
+    ) -> np.ndarray:
         """Build the linear propagation matrix.
 
         Returns:
             np.ndarray: The propagator
         """
-        prop_2d = super()._build_propagator()
-        prop_t = np.exp(-1j * self.D0 / 2 * self.Omega**2)
-        # prop_t *= np.exp(1 / self.vg * self.Omega)
-        return prop_2d * prop_t
+        prop_2d = super()._build_propagator(dz=dz, dtype=dtype)
+        step = self.delta_z if dz is None else dz
+        target_dtype = prop_2d.dtype if dtype is None else np.dtype(dtype)
+        # Keep existing temporal factor when dz == delta_z, scale by step / delta_z if overridden
+        scale_t = 1.0 if (dz is None or self.delta_z == 0) else (step / self.delta_z)
+        prop_t = np.exp(-1j * self.D0 / 2 * self.Omega**2 * scale_t)
+        return (prop_2d * prop_t).astype(
+            np.result_type(prop_2d.dtype, target_dtype), copy=False
+        )
 
     def _prepare_output_array(self, E_in: np.ndarray, normalize: bool) -> np.ndarray:
         """Prepare the output arrays depending on __BACKEND__.
